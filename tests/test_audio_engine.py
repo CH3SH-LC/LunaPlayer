@@ -38,22 +38,25 @@ from tests.test_base import ensure_qapp
 
 SINE_440_FILE: Optional[str] = None
 SINE_220_FILE: Optional[str] = None
+MONO_44100_FILE: Optional[str] = None
 
 
 def create_sine_wav(duration_sec: float = 1.0,
                     frequency: float = 440.0,
-                    sample_rate: int = TARGET_SAMPLE_RATE) -> str:
-    """Generate a stereo sine-wave WAV file and return its path."""
+                    sample_rate: int = TARGET_SAMPLE_RATE,
+                    channels: int = 2) -> str:
+    """Generate a sine-wave WAV file and return its path."""
     n = int(sample_rate * duration_sec)
     samples = bytearray()
+    frame = "<" + "h" * channels
     for i in range(n):
         val = int(math.sin(2 * math.pi * frequency * i / sample_rate) * 32767 * 0.3)
-        samples += struct.pack("<hh", val, val)
+        samples += struct.pack(frame, *([val] * channels))
 
     tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
     tmp.close()
     with wave.open(tmp.name, "wb") as w:
-        w.setnchannels(2)
+        w.setnchannels(channels)
         w.setsampwidth(2)
         w.setframerate(sample_rate)
         w.writeframes(bytes(samples))
@@ -62,14 +65,17 @@ def create_sine_wav(duration_sec: float = 1.0,
 
 def setUpModule() -> None:
     """Create shared test WAV files once for the whole module."""
-    global SINE_440_FILE, SINE_220_FILE
+    global SINE_440_FILE, SINE_220_FILE, MONO_44100_FILE
     SINE_440_FILE = create_sine_wav(0.5, 440.0)
     SINE_220_FILE = create_sine_wav(0.5, 220.0)
+    # 44.1 kHz mono: the sample rate matches the sink, so only the channel
+    # count requires upmixing.
+    MONO_44100_FILE = create_sine_wav(0.5, 440.0, channels=1)
 
 
 def tearDownModule() -> None:
     """Clean up shared test WAV files."""
-    for p in (SINE_440_FILE, SINE_220_FILE):
+    for p in (SINE_440_FILE, SINE_220_FILE, MONO_44100_FILE):
         if p is not None:
             try:
                 Path(p).unlink(missing_ok=True)
@@ -149,6 +155,23 @@ class TestAudioDecoder(unittest.TestCase):
                 len(chunk) % 4, 0,
                 f"PCM chunk size {len(chunk)} is not a multiple of 4",
             )
+
+    def test_mono_source_is_upmixed_to_stereo_frames(self) -> None:
+        """A mono file must still produce stereo-sized frames.
+
+        Regression: the channel count used to be ignored, so mono PCM was
+        pushed into a stereo sink one sample per channel, halving the byte
+        rate and playing the track at double speed.
+        """
+        self.decoder.configure(MONO_44100_FILE)  # type: ignore[arg-type]
+        self.decoder.start()
+        self._wait_for_finished()
+        self.assertGreater(len(self.received_pcm), 0)
+        total = sum(len(c) for c in self.received_pcm)
+        # Same duration as the stereo file, so the same ~88200 bytes.
+        self.assertAlmostEqual(total, 88200, delta=2000)
+        for chunk in self.received_pcm:
+            self.assertEqual(len(chunk) % 4, 0)
 
     def test_duration_signal(self) -> None:
         """Decoder should emit duration_changed with the correct duration."""

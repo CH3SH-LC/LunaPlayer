@@ -43,112 +43,34 @@ def _frame_to_s16_packed(frame) -> Optional[bytearray]:
     beyond ``frame.samples`` picks up uninitialised memory, which is the
     root cause of noise + wrong playback speed.
 
-    Supported formats:
-      s16/s16p   – 16-bit integer  (packed / planar)
-      s32/s32p   – 32-bit integer  (packed / planar)  → downscale
-      flt/fltp   – 32-bit float    (packed / planar)
-      dbl/dblp   – 64-bit float    (packed / planar)  → float64 → int16
+    Only packed s16 is handled here – everything else returns ``None`` and is
+    converted by swresample, which beats per-sample Python loops.
     """
     try:
         fmt_name = frame.format.name if hasattr(frame.format, "name") else str(frame.format)
     except Exception:
         return None
 
-    n_planes = len(frame.planes)
-    if n_planes == 0:
-        return bytearray()
+    if fmt_name.lower() != "s16" or len(frame.planes) != 1:
+        return None  # caller falls back to AudioResampler
 
     ns = int(frame.samples)            # valid samples per channel
     nc = frame.layout.nb_channels
     if ns <= 0:
         return bytearray()
 
-    fmt_lower = fmt_name.lower()
-    is_float = fmt_lower in ("flt", "fltp")
-    is_double = fmt_lower in ("dbl", "dblp")
-    is_s32 = fmt_lower in ("s32", "s32p")
-    is_s16 = fmt_lower in ("s16", "s16p")
-
-    if not (is_float or is_double or is_s32 or is_s16):
-        return None  # fallback → AudioResampler
-
-    planes = frame.planes
-
-    # ── 1. s16 / s16p ──────────────────────────────────────────────
-    if is_s16:
-        if n_planes == 1:
-            nbytes = int(ns * nc * 2)
-            return bytearray(memoryview(planes[0])[:nbytes])
-        # Planar s16p: interleave via zero-copy stride assignment.
-        buf = bytearray(ns * nc * 2)
-        mv = memoryview(buf).cast("h")
-        for ch in range(min(nc, n_planes)):
-            mv[ch::nc] = memoryview(planes[ch]).cast("h")[:ns]
-        return buf
-
-    # ── 2. s32 / s32p (downscale 32→16 bit) ────────────────────────
-    if is_s32:
-        if n_planes == 1:
-            data = memoryview(planes[0]).cast("i")[: ns * nc]
-            buf = bytearray(len(data) * 2)
-            mv = memoryview(buf).cast("h")
-            for i, val in enumerate(data):
-                mv[i] = max(-32768, min(32767, val >> 16))
-            return buf
-        buf = bytearray(ns * nc * 2)
-        mv = memoryview(buf).cast("h")
-        for ch in range(min(nc, n_planes)):
-            src = memoryview(planes[ch]).cast("i")[:ns]
-            for i in range(ns):
-                mv[ch + i * nc] = max(-32768, min(32767, src[i] >> 16))
-        return buf
-
-    # ── 3. flt / fltp ──────────────────────────────────────────────
-    if is_float:
-        if n_planes == 1:
-            data = memoryview(planes[0]).cast("f")[: ns * nc]
-            buf = bytearray(len(data) * 2)
-            mv = memoryview(buf).cast("h")
-            for i, val in enumerate(data):
-                mv[i] = int(max(-1.0, min(1.0, val)) * 32767)
-            return buf
-        buf = bytearray(ns * nc * 2)
-        mv = memoryview(buf).cast("h")
-        for ch in range(min(nc, n_planes)):
-            src = memoryview(planes[ch]).cast("f")[:ns]
-            for i in range(ns):
-                mv[ch + i * nc] = int(max(-1.0, min(1.0, src[i])) * 32767)
-        return buf
-
-    # ── 4. dbl / dblp (float64 → int16) ────────────────────────────
-    if is_double:
-        if n_planes == 1:
-            data = memoryview(planes[0]).cast("d")[: ns * nc]
-            buf = bytearray(len(data) * 2)
-            mv = memoryview(buf).cast("h")
-            for i, val in enumerate(data):
-                mv[i] = int(max(-1.0, min(1.0, val)) * 32767)
-            return buf
-        buf = bytearray(ns * nc * 2)
-        mv = memoryview(buf).cast("h")
-        for ch in range(min(nc, n_planes)):
-            src = memoryview(planes[ch]).cast("d")[:ns]
-            for i in range(ns):
-                mv[ch + i * nc] = int(max(-1.0, min(1.0, src[i])) * 32767)
-        return buf
-
-    return None
+    nbytes = int(ns * nc * 2)
+    return bytearray(memoryview(frame.planes[0])[:nbytes])
 
 
 def _frames_to_pcm_bytes(out_frames: list) -> bytearray:
-    """Legacy helper – delegates to _frame_to_s16_packed with fallback."""
+    """Concatenate AudioResampler output frames (packed s16 stereo) into bytes."""
     buf = bytearray()
     for out_fr in out_frames:
         if out_fr is None:
             continue
         converted = _frame_to_s16_packed(out_fr)
         if converted is None:
-            # Unsupported format – skip (caller should use resampler).
             continue
         buf.extend(converted)
     return buf
@@ -178,6 +100,23 @@ PCM_BATCH_SIZE = 8192
 DECODER_BACKPRESSURE_SLEEP_S = 0.05
 
 POSITION_UPDATE_INTERVAL_MS = 250
+
+
+def _needs_resample(frame) -> bool:
+    """True when *frame* must be converted to match the sink's format.
+
+    Rate, channel count and sample format all matter: matching only the rate
+    fed mono PCM into a stereo sink, so it played at double speed.
+    """
+    try:
+        fmt_name = frame.format.name.lower()
+    except Exception:
+        return True
+    return (
+        frame.sample_rate != TARGET_SAMPLE_RATE
+        or frame.layout.nb_channels != TARGET_CHANNELS
+        or fmt_name != "s16"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -320,17 +259,25 @@ class AudioDecoder(QThread):
             except Exception:
                 pass
 
-            # --- resampler for rate / format conversion (lazy init) ---
+            # --- resampler for rate / channel / format conversion (lazy init) ---
             _resampler: Optional[AudioResampler] = None
+            _resampler_key: Optional[tuple] = None
 
-            def _ensure_resampler() -> AudioResampler:
-                nonlocal _resampler
-                if _resampler is None:
+            def _ensure_resampler(frame) -> AudioResampler:
+                """Return an AudioResampler matching *frame*'s source format.
+
+                A stale swr context turns changed input into garbage instead of
+                failing, so rebuild it when the format shifts mid-file.
+                """
+                nonlocal _resampler, _resampler_key
+                key = (frame.sample_rate, frame.layout.name)
+                if _resampler is None or _resampler_key != key:
                     _resampler = AudioResampler(
                         format="s16",
                         layout="stereo",
                         rate=TARGET_SAMPLE_RATE,
                     )
+                    _resampler_key = key
                 return _resampler
 
             # --- decode loop ---
@@ -352,17 +299,13 @@ class AudioDecoder(QThread):
                         if frame is None:
                             continue
 
-                        # Determine if rate conversion is needed.
-                        need_rate_conv = (frame.sample_rate != TARGET_SAMPLE_RATE)
-
-                        if need_rate_conv:
-                            out_frames = _ensure_resampler().resample(frame)
+                        # Mono, multichannel and non-s16 sources must be
+                        # converted, or the sink misreads the PCM.
+                        if _needs_resample(frame):
+                            out_frames = _ensure_resampler(frame).resample(frame)
                             pcm = _frames_to_pcm_bytes(out_frames)
                         else:
                             pcm = _frame_to_s16_packed(frame)
-                            if pcm is None:
-                                out_frames = _ensure_resampler().resample(frame)
-                                pcm = _frames_to_pcm_bytes(out_frames)
 
                         if pcm:
                             self._pcm_buf.extend(pcm)
