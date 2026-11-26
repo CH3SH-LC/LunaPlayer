@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.models.song import Song
+from app.services.music_provider import AUTO_SITE, PLATFORMS, SITE_OPTIONS
 
 
 # ===================================================================
@@ -97,12 +98,15 @@ class SearchPanel(QWidget):
         Emitted when the user clicks "Add to playlist" for a result.
     download_requested(song)
         Emitted when the user clicks "Download" for a result.
+    site_changed(site_id)
+        Emitted when the user picks a different search API mirror.
     """
 
     add_to_playlist_requested = Signal(object)  # Song
     download_requested = Signal(object)         # Song
     selection_changed = Signal(object)          # Song | None
     results_changed = Signal(int)
+    site_changed = Signal(str)                  # Search API mirror id
 
     def __init__(self, embedded: bool = True, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -128,17 +132,28 @@ class SearchPanel(QWidget):
         search_row.addWidget(self._search_btn)
         layout.addLayout(search_row)
 
-        # --- Source selector ---
+        # --- Platform / API mirror selectors ---
         source_row = QHBoxLayout()
-        source_label = QLabel("来源:")
-        source_label.setStyleSheet("font-size: 12px; color: #98A6B5;")
-        source_row.addWidget(source_label)
+        platform_label = QLabel("平台:")
+        platform_label.setStyleSheet("font-size: 12px; color: #98A6B5;")
+        source_row.addWidget(platform_label)
 
         self._source_combo = QComboBox()
-        self._source_combo.addItem("网易云音乐", "netease")
-        self._source_combo.addItem("QQ音乐", "qq")
-        self._source_combo.addItem("酷狗音乐", "kugou")
+        for platform_id, label in PLATFORMS:
+            self._source_combo.addItem(label, platform_id)
         source_row.addWidget(self._source_combo, 1)
+
+        site_label = QLabel("接口:")
+        site_label.setStyleSheet("font-size: 12px; color: #98A6B5;")
+        source_row.addWidget(site_label)
+
+        self._site_combo = QComboBox()
+        for site_id, label in SITE_OPTIONS:
+            self._site_combo.addItem(label, site_id)
+        self._site_combo.setToolTip("所选接口不可用时会自动切换到其他接口，可固定使用某个站点")
+        self._site_combo.currentIndexChanged.connect(
+            lambda _index: self.site_changed.emit(str(self._site_combo.currentData())))
+        source_row.addWidget(self._site_combo, 1)
         layout.addLayout(source_row)
 
         # --- Status / placeholder ---
@@ -207,6 +222,7 @@ class SearchPanel(QWidget):
         self._is_last_page: bool = False
         self._current_keyword: str = ""
         self._current_source: str = "netease"
+        self._current_site: str = AUTO_SITE
         self._refresh_download_tooltip()
 
         # Enable buttons when result(s) are selected.
@@ -221,6 +237,15 @@ class SearchPanel(QWidget):
         """Set the search provider instance (must implement ``search`` method
         and emit ``results_ready`` / ``search_error`` signals)."""
         self._search_provider = provider
+
+    def set_site(self, site_id: str) -> None:
+        """Select the search API mirror without emitting ``site_changed``."""
+        index = self._site_combo.findData(site_id)
+        if index < 0:
+            return
+        self._site_combo.blockSignals(True)
+        self._site_combo.setCurrentIndex(index)
+        self._site_combo.blockSignals(False)
 
     def set_download_dir(self, download_dir: str) -> None:
         """Update the destination directory shown by the download tooltip."""
@@ -319,6 +344,7 @@ class SearchPanel(QWidget):
 
         self._current_keyword = keyword
         self._current_source = self._source_combo.currentData()
+        self._current_site = str(self._site_combo.currentData())
         self._current_page = page
 
         self._status_label.setText(f"搜索中… (第 {page} 页)")
@@ -332,7 +358,7 @@ class SearchPanel(QWidget):
 
         if self._search_provider is not None and hasattr(self._search_provider, "search"):
             source = self._source_combo.currentData()
-            self._search_provider.search(keyword, page=page, source=source)
+            self._search_provider.search(keyword, page=page, source=source, site=self._current_site)
         else:
             self._status_label.setText("未配置搜索服务")
 

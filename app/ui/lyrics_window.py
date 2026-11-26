@@ -85,12 +85,14 @@ class LrcParser:
     def load(cls, file_path: str) -> List[LrcLine]:
         """Load and parse an LRC file from disk."""
         try:
-            text = Path(file_path).read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            text = Path(file_path).read_text(encoding="gbk")
-        except FileNotFoundError:
-            logger.warning("LRC file not found: %s", file_path)
+            raw = Path(file_path).read_bytes()
+        except OSError as exc:
+            logger.warning("Failed to read LRC file %s: %s", file_path, exc)
             return []
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("gb18030", errors="replace")
         return cls.parse(text)
 
 

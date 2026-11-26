@@ -63,7 +63,7 @@ from app.paths import default_download_dir
 from app.services.audio_metadata import extract_cover_art, extract_song_metadata
 from app.ui.lyrics_window import LrcParser, LyricsWindow
 from app.ui.widgets import PlaylistWidget, SearchPanel, SongInfoDialog, Settings, SettingsDialog
-from app.services.music_provider import MusicProvider
+from app.services.music_provider import AUTO_SITE, MusicProvider
 import app.services.config as cfg
 
 logger = logging.getLogger(__name__)
@@ -917,6 +917,7 @@ class MainWindow(QMainWindow):
         self._search_panel.download_requested.connect(self._on_search_download)
         self._search_panel.selection_changed.connect(self._on_search_selection_changed)
         self._search_panel.results_changed.connect(self._on_search_results_changed)
+        self._search_panel.site_changed.connect(self._on_search_site_changed)
 
         # -- Search provider --
         self._search_provider.results_ready.connect(self._search_panel.display_results)
@@ -1539,7 +1540,7 @@ class MainWindow(QMainWindow):
         """
         self._active_downloads += 1
         self._search_provider.download(song, self._download_dir)
-        if self._download_lyrics and song.lrc_url:
+        if self._download_lyrics and (song.lyrics_text or song.lrc_url):
             self._active_downloads += 1
             self._search_provider.download_lyrics(song, self._download_dir)
         self._status_label.setText(
@@ -1607,7 +1608,7 @@ class MainWindow(QMainWindow):
         self._search_inspector.update_song(
             song,
             is_favorite=bool(song and song.file_path in self._favorites_manager.favorite_paths),
-            note="在线结果可以加入当前队列或下载到本地；本地化后可获得完整详情。",
+            note="在线结果可以加入当前队列或下载到本地。由于版权限制，部分歌曲链接可能无效，敬请谅解。",
             allow_details=bool(song and self._can_show_song_details(song)),
         )
 

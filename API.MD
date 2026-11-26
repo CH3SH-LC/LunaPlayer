@@ -1,6 +1,17 @@
-# 线上音乐搜索指南
+# 线上音乐搜索接口说明
 
-BASE URL: https://music.90svip.cn/
+本软件不绑定单一接口站点。所有站点都实现了同一套“maicong/music”风格接口，
+站点清单维护在 `app/services/music_provider.py` 的 `SOURCES` 中，**新增站点只需加一条记录**。
+
+## 已接入的站点
+
+| id | 地址 | 已知可用平台 |
+| --- | --- | --- |
+| `imfang` | `https://m.imfang.net/` | 网易云、QQ |
+| `iqwq` | `https://music.iqwq.cn/` | 网易云 |
+
+> 旧接口 `https://music.90svip.cn/` 已无法连接，已从列表中移除。
+> 界面选择“自动选择”时按上表顺序尝试，某个站点失败会自动切换到其余站点。
 
 ## 数据格式
 ### 列表
@@ -14,9 +25,13 @@ input: 用户输入
 
 filter：过滤类型，如name, id等。本软件仅实现name
 
-type：提供商，包含netease（网易）、qq、kugou（酷狗）、kuwo四种
+type：提供商。接口支持 netease（网易）、qq、kugou（酷狗）、kuwo（酷我），
+但界面上只保留**网易**与**QQ**两个入口——酷狗两边都返回 404，酷我拿不到可用直链。
 
 page： 页数
+
+各站点对平台的覆盖并不完整（见上表），代码用 `MusicSource.supports` 标注，
+搜索时自动跳过不支持该平台的站点。
 
 ### 歌曲/歌词/封面(url/lrc/pic)
 请求方法：GET
@@ -27,20 +42,23 @@ page： 页数
 
 歌曲和封面均会重定向
 
+新站点返回的是各平台 CDN 直链（网易为 `http://music.163.com/song/media/outer/url?id=xxx.mp3`，
+QQ 为 `.m4a`），无版权 / 需 VIP 的歌曲会返回站点错误页或 403，下载时会校验响应内容。
+
 ## 请求示例
 
 ### 请求列表
 
-**请求代码**
+**请求代码**（以 `https://m.imfang.net/` 为例，其余站点把域名换掉即可）
 
 ```powershell
 $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
 $session.UserAgent = "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36 Edg/127.0.0.0"
-Invoke-WebRequest -UseBasicParsing -Uri "https://music.90svip.cn/" `
+Invoke-WebRequest -UseBasicParsing -Uri "https://m.imfang.net/" `
 -Method "POST" `
 -WebSession $session `
 -Headers @{
-"authority"="music.90svip.cn"
+"authority"="m.imfang.net"
   "method"="POST"
   "path"="/"
   "scheme"="https"
@@ -48,9 +66,9 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://music.90svip.cn/" `
   "accept-encoding"="gzip, deflate, br, zstd"
   "accept-language"="zh-CN,zh-TW;q=0.9,zh;q=0.8,en-US;q=0.7,en;q=0.6"
   "dnt"="1"
-  "origin"="https://music.90svip.cn" # Important
+  "origin"="https://m.imfang.net" # Important
   "priority"="u=1, i"
-  "referer"="https://music.90svip.cn/?name=Test&type=netease" # Important
+  "referer"="https://m.imfang.net/?name=Test&type=netease" # Important
   "sec-ch-ua"="`"Not)A;Brand`";v=`"99`", `"Microsoft Edge`";v=`"127`", `"Chromium`";v=`"127`""
   "sec-ch-ua-mobile"="?1"
   "sec-ch-ua-platform"="`"Android`""
@@ -69,49 +87,24 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://music.90svip.cn/" `
 {
   "data": [
     {
-      "link": "https://music.163.com/#/song?id=1822070830", //
-      "songid": 1822070830,
-      "name": "TEST",
-      "artist": "邓典果DDG",
-      "lrc": "api.php?get=lrc&type=wy&id=1822070830&sign=4bBWCJjYKnB6M&t=1782018878", //歌词地址
-      "url": "api.php?get=url&type=wy&id=1822070830&sign=4bBWCJjYKnB6M&t=1782018878", //下载地址
-      "cover": "api.php?get=pic&type=wy&id=1822070830&sign=4bBWCJjYKnB6M&t=1782018878" //封面地址
-    },
-    {
-      "link": "https://music.163.com/#/song?id=3336542475",
+      "type": "netease",
+      "link": "http://music.163.com/#/song?id=3336542475",
       "songid": 3336542475,
-      "name": "TEST ME",
-      "artist": "ちゃんみな",
-      "lrc": "api.php?get=lrc&type=wy&id=3336542475&sign=96xhpnkQk9dgE&t=1782018878",
-      "url": "api.php?get=url&type=wy&id=3336542475&sign=96xhpnkQk9dgE&t=1782018878",
-      "cover": "api.php?get=pic&type=wy&id=3336542475&sign=96xhpnkQk9dgE&t=1782018878"
+      "title": "TEST ME",              // 旧站字段名为 name
+      "author": "ちゃんみな",           // 旧站字段名为 artist
+      "url": "http://music.163.com/song/media/outer/url?id=3336542475.mp3", // 音频直链
+      "lrc": "[00:00.000] 作曲 : ちゃんみな\n[00:01.000] 作词 : ...",       // 内嵌歌词文本；旧站为歌词 URL
+      "pic": "http://p1.music.126.net/xxx/xxx.jpg?param=300x300"            // 封面；旧站字段名为 cover
     },
     {
-      "link": "https://music.163.com/#/song?id=3390037515",
-      "songid": 3390037515,
-      "name": "Not Exactly (Rinzen Remix)",
-      "artist": "deadmau5/Rinzen",
-      "lrc": "api.php?get=lrc&type=wy&id=3390037515&sign=a6b5tFLxh6Iek&t=1782018878",
-      "url": "api.php?get=url&type=wy&id=3390037515&sign=a6b5tFLxh6Iek&t=1782018878",
-      "cover": "api.php?get=pic&type=wy&id=3390037515&sign=a6b5tFLxh6Iek&t=1782018878"
-    },
-    {
-      "link": "https://music.163.com/#/song?id=3387145907",
-      "songid": 3387145907,
-      "name": "TEST",
-      "artist": "YeZippo",
-      "lrc": "api.php?get=lrc&type=wy&id=3387145907&sign=8ao1X5OHpjSOU&t=1782018878",
-      "url": "api.php?get=url&type=wy&id=3387145907&sign=8ao1X5OHpjSOU&t=1782018878",
-      "cover": "api.php?get=pic&type=wy&id=3387145907&sign=8ao1X5OHpjSOU&t=1782018878"
-    },
-    {
-      "link": "https://music.163.com/#/song?id=30482519",
-      "songid": 30482519,
-      "name": "向天再借五百年",
-      "artist": "韩磊",
-      "lrc": "api.php?get=lrc&type=wy&id=30482519&sign=11iGRSrggChPg&t=1782018878",
-      "url": "api.php?get=url&type=wy&id=30482519&sign=11iGRSrggChPg&t=1782018878",
-      "cover": "api.php?get=pic&type=wy&id=30482519&sign=11iGRSrggChPg&t=1782018878"
+      "type": "netease",
+      "link": "http://music.163.com/#/song?id=1822070830",
+      "songid": 1822070830,
+      "title": "TEST",
+      "author": "邓典果DDG",
+      "url": "http://music.163.com/song/media/outer/url?id=1822070830.mp3",
+      "lrc": "[00:00.000] 作词 : 邓典果DDG\n[00:01.000] 作曲 : 邓典果DDG",
+      "pic": "http://p1.music.126.net/xxx/xxx.jpg?param=300x300"
     }
     // 以下省略
   ],
@@ -122,12 +115,17 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://music.90svip.cn/" `
 
 ### 请求歌词
 
-**请求代码**
+当前接入的两个站点直接把歌词**内嵌在搜索结果的 `lrc` 字段**里，无需再发请求，
+代码会把它写成与音频同名的 `.lrc` 文件。
+
+下面这种「`lrc` 是 URL」的形态仍然被兼容（旧站即如此），此时用 GET 抓取：
+
+**请求代码**（`<站点>` 与签名参数由该站点的搜索结果给出）
 
 ```powershell
 $session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
 $session.UserAgent = "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36 Edg/127.0.0.0"
-Invoke-WebRequest -UseBasicParsing -Uri "https://music.90svip.cn/api.php?get=lrc&type=qq&id=004Y6ZHz2Yaj1X&sign=696fBRAN6JUZA&t=1782019544" `
+Invoke-WebRequest -UseBasicParsing -Uri "<站点>/api.php?get=lrc&type=qq&id=004Y6ZHz2Yaj1X&sign=696fBRAN6JUZA&t=1782019544" `
 -WebSession $session `
 -Headers @{
 "authority"="music.90svip.cn"
@@ -139,7 +137,7 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://music.90svip.cn/api.php?get=lrc
   "accept-language"="zh-CN,zh-TW;q=0.9,zh;q=0.8,en-US;q=0.7,en;q=0.6"
   "dnt"="1"
   "priority"="u=1, i"
-  "referer"="https://music.90svip.cn/?name=Test&type=qq"
+  "referer"="<站点>/?name=Test&type=qq"
   "sec-ch-ua"="`"Not)A;Brand`";v=`"99`", `"Microsoft Edge`";v=`"127`", `"Chromium`";v=`"127`""
   "sec-ch-ua-mobile"="?1"
   "sec-ch-ua-platform"="`"Android`""
@@ -188,3 +186,12 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://music.90svip.cn/api.php?get=lrc
 [01:57.43]I know they're right but right now it feels good
 # 以下省略
 ```
+
+## 已知限制
+
+- 各站点对平台的覆盖不完整（如 `imfang` 搜不到酷我、`iqwq` 不支持 QQ），
+  搜索时会跳过不支持该平台的站点。
+- 酷狗（两个站点都 404）与酷我（无可用直链）已从平台入口中移除。
+- 音频直链由各平台 CDN 给出，无版权 / 需 VIP 的歌曲会返回错误页或 403。
+  下载时会校验响应内容，命中错误页会提示“该歌曲无版权或链接已失效”，
+  不会把网页存成音频文件。

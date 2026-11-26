@@ -31,10 +31,12 @@ class Song:
     file_path: str = ""
     file_format: str = ""
     lrc_url: str = ""  # Online lyrics URL (empty for local songs).
+    lyrics_text: str = ""  # Inline LRC text when the search API embeds it.
 
     def __post_init__(self) -> None:
         """Normalise string fields to avoid accidental None."""
-        for field_name in ("title", "artist", "album", "file_path", "file_format", "lrc_url"):
+        for field_name in ("title", "artist", "album", "file_path", "file_format",
+                           "lrc_url", "lyrics_text"):
             value = getattr(self, field_name)
             if value is None:
                 object.__setattr__(self, field_name, "")

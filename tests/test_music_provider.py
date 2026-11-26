@@ -5,9 +5,14 @@ from __future__ import annotations
 import unittest
 
 from app.services.music_provider import (
+    AUTO_SITE,
+    SOURCES,
     _build_song,
     _select_audio_format,
+    candidate_sources,
 )
+
+_BASE = "https://m.imfang.net/"
 
 
 class TestMusicProviderFormatDetection(unittest.TestCase):
@@ -82,41 +87,88 @@ class TestMusicProviderFormatDetection(unittest.TestCase):
             "artist": "Artist",
             "url": "api.php?get=url&id=1",
             "format": "flac",
-        })
+        }, _BASE)
 
         self.assertIsNotNone(song)
         self.assertEqual(song.file_format, "")
 
-    def test_php_api_url_leaves_format_empty(self) -> None:
-        """Regression: PHP API URLs must not set any format at search time."""
+    def test_relative_url_is_resolved_against_source(self) -> None:
+        """A relative 'url' must be joined with the mirror that returned it."""
+        song = _build_song({"name": "Test", "url": "api.php?get=url&id=xxx"}, _BASE)
+
+        self.assertIsNotNone(song)
+        self.assertEqual(song.file_path, "https://m.imfang.net/api.php?get=url&id=xxx")
+
+    def test_maicong_fields_are_understood(self) -> None:
+        """Mirrors of the same API use title/author/pic instead of name/artist."""
         song = _build_song({
-            "name": "Test",
-            "artist": "Artist",
-            "url": "https://music.90svip.cn/api.php?get=url&type=wy&id=xxx&sign=abc&t=123",
-        })
+            "title": "晴天",
+            "author": "周杰伦",
+            "url": "http://music.163.com/song/media/outer/url?id=1.mp3",
+            "lrc": "[00:01.00]歌词",
+        }, _BASE)
+
         self.assertIsNotNone(song)
-        self.assertEqual(song.file_format, "")
+        self.assertEqual(song.title, "晴天")
+        self.assertEqual(song.artist, "周杰伦")
+        self.assertEqual(song.lyrics_text, "[00:01.00]歌词")
+        self.assertEqual(song.lrc_url, "")
 
     def test_build_song_captures_absolute_lrc_url(self) -> None:
-        """The relative 'lrc' field is stored as an absolute URL for later download."""
+        """A URL-shaped 'lrc' field is stored as an absolute URL."""
         song = _build_song({
             "name": "Example",
             "artist": "Artist",
             "url": "api.php?get=url&id=1",
             "lrc": "api.php?get=lrc&id=1",
-        })
+        }, _BASE)
+
         self.assertIsNotNone(song)
-        self.assertEqual(song.lrc_url, "https://music.90svip.cn/api.php?get=lrc&id=1")
+        self.assertEqual(song.lrc_url, "https://m.imfang.net/api.php?get=lrc&id=1")
+        self.assertEqual(song.lyrics_text, "")
 
     def test_build_song_lrc_url_stays_empty_when_missing(self) -> None:
-        """Songs without a lyrics field must default to an empty lrc_url."""
+        """Songs without a lyrics field must default to empty lyrics fields."""
         song = _build_song({
             "name": "Example",
             "artist": "Artist",
             "url": "api.php?get=url&id=1",
-        })
+        }, _BASE)
+
         self.assertIsNotNone(song)
         self.assertEqual(song.lrc_url, "")
+        self.assertEqual(song.lyrics_text, "")
+
+    def test_build_song_skips_entry_without_title(self) -> None:
+        self.assertIsNone(_build_song({"artist": "Artist", "url": "x.mp3"}, _BASE))
+
+
+class TestMusicProviderSources(unittest.TestCase):
+    def test_auto_mode_offers_every_mirror_supporting_the_platform(self) -> None:
+        candidates = candidate_sources("netease", AUTO_SITE)
+
+        self.assertEqual([source.id for source in candidates], [s.id for s in SOURCES])
+
+    def test_selected_mirror_is_tried_first(self) -> None:
+        candidates = candidate_sources("netease", "iqwq")
+
+        self.assertEqual(candidates[0].id, "iqwq")
+        self.assertIn("imfang", [source.id for source in candidates])
+
+    def test_mirrors_without_platform_support_are_skipped(self) -> None:
+        candidates = candidate_sources("qq", AUTO_SITE)
+
+        self.assertEqual([source.id for source in candidates], ["imfang"])
+
+    def test_selected_mirror_without_support_falls_back(self) -> None:
+        candidates = candidate_sources("qq", "iqwq")
+
+        self.assertEqual([source.id for source in candidates], ["imfang"])
+
+    def test_unknown_platform_falls_back_to_all_mirrors(self) -> None:
+        candidates = candidate_sources("kugou", AUTO_SITE)
+
+        self.assertEqual([source.id for source in candidates], [s.id for s in SOURCES])
 
     def test_magic_bytes_beat_content_disposition(self) -> None:
         """Magic bytes detection must take priority over Content-Disposition."""
