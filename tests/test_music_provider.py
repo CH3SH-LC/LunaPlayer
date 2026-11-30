@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import os
 import unittest
+from unittest import mock
 
+from app.services import music_provider
 from app.services.music_provider import (
-    AUTO_SITE,
-    SOURCES,
-    _build_song,
+    API_KEY_ENV,
+    _SourceError,
+    _api_get,
+    _redact,
     _select_audio_format,
-    candidate_sources,
+    _song_from_search_item,
+    _split_remote_ref,
+    get_api_key,
+    remote_ref,
 )
-
-_BASE = "https://m.imfang.net/"
 
 
 class TestMusicProviderFormatDetection(unittest.TestCase):
@@ -79,97 +84,6 @@ class TestMusicProviderFormatDetection(unittest.TestCase):
 
         self.assertEqual(fmt, "aac")
 
-    def test_build_song_leaves_format_empty(self) -> None:
-        """Format is not determined at search time; it is detected at
-        download/play time from the actual file content."""
-        song = _build_song({
-            "name": "Example",
-            "artist": "Artist",
-            "url": "api.php?get=url&id=1",
-            "format": "flac",
-        }, _BASE)
-
-        self.assertIsNotNone(song)
-        self.assertEqual(song.file_format, "")
-
-    def test_relative_url_is_resolved_against_source(self) -> None:
-        """A relative 'url' must be joined with the mirror that returned it."""
-        song = _build_song({"name": "Test", "url": "api.php?get=url&id=xxx"}, _BASE)
-
-        self.assertIsNotNone(song)
-        self.assertEqual(song.file_path, "https://m.imfang.net/api.php?get=url&id=xxx")
-
-    def test_maicong_fields_are_understood(self) -> None:
-        """Mirrors of the same API use title/author/pic instead of name/artist."""
-        song = _build_song({
-            "title": "晴天",
-            "author": "周杰伦",
-            "url": "http://music.163.com/song/media/outer/url?id=1.mp3",
-            "lrc": "[00:01.00]歌词",
-        }, _BASE)
-
-        self.assertIsNotNone(song)
-        self.assertEqual(song.title, "晴天")
-        self.assertEqual(song.artist, "周杰伦")
-        self.assertEqual(song.lyrics_text, "[00:01.00]歌词")
-        self.assertEqual(song.lrc_url, "")
-
-    def test_build_song_captures_absolute_lrc_url(self) -> None:
-        """A URL-shaped 'lrc' field is stored as an absolute URL."""
-        song = _build_song({
-            "name": "Example",
-            "artist": "Artist",
-            "url": "api.php?get=url&id=1",
-            "lrc": "api.php?get=lrc&id=1",
-        }, _BASE)
-
-        self.assertIsNotNone(song)
-        self.assertEqual(song.lrc_url, "https://m.imfang.net/api.php?get=lrc&id=1")
-        self.assertEqual(song.lyrics_text, "")
-
-    def test_build_song_lrc_url_stays_empty_when_missing(self) -> None:
-        """Songs without a lyrics field must default to empty lyrics fields."""
-        song = _build_song({
-            "name": "Example",
-            "artist": "Artist",
-            "url": "api.php?get=url&id=1",
-        }, _BASE)
-
-        self.assertIsNotNone(song)
-        self.assertEqual(song.lrc_url, "")
-        self.assertEqual(song.lyrics_text, "")
-
-    def test_build_song_skips_entry_without_title(self) -> None:
-        self.assertIsNone(_build_song({"artist": "Artist", "url": "x.mp3"}, _BASE))
-
-
-class TestMusicProviderSources(unittest.TestCase):
-    def test_auto_mode_offers_every_mirror_supporting_the_platform(self) -> None:
-        candidates = candidate_sources("netease", AUTO_SITE)
-
-        self.assertEqual([source.id for source in candidates], [s.id for s in SOURCES])
-
-    def test_selected_mirror_is_tried_first(self) -> None:
-        candidates = candidate_sources("netease", "iqwq")
-
-        self.assertEqual(candidates[0].id, "iqwq")
-        self.assertIn("imfang", [source.id for source in candidates])
-
-    def test_mirrors_without_platform_support_are_skipped(self) -> None:
-        candidates = candidate_sources("qq", AUTO_SITE)
-
-        self.assertEqual([source.id for source in candidates], ["imfang"])
-
-    def test_selected_mirror_without_support_falls_back(self) -> None:
-        candidates = candidate_sources("qq", "iqwq")
-
-        self.assertEqual([source.id for source in candidates], ["imfang"])
-
-    def test_unknown_platform_falls_back_to_all_mirrors(self) -> None:
-        candidates = candidate_sources("kugou", AUTO_SITE)
-
-        self.assertEqual([source.id for source in candidates], [s.id for s in SOURCES])
-
     def test_magic_bytes_beat_content_disposition(self) -> None:
         """Magic bytes detection must take priority over Content-Disposition."""
         fmt = _select_audio_format(
@@ -180,6 +94,59 @@ class TestMusicProviderSources(unittest.TestCase):
             "mp3",
         )
         self.assertEqual(fmt, "mp3")
+
+
+class TestSearchItemMapping(unittest.TestCase):
+    def test_search_item_becomes_unresolved_song(self) -> None:
+        """Search only returns ids, so the address is resolved later."""
+        song = _song_from_search_item(
+            {"type": "qq", "id": "0039MnYb0qxYhV", "name": "晴天",
+             "artist": "周杰伦", "album": "叶惠美"},
+            "qq",
+        )
+
+        self.assertIsNotNone(song)
+        self.assertEqual(song.title, "晴天")
+        self.assertEqual(song.artist, "周杰伦")
+        self.assertEqual(song.album, "叶惠美")
+        self.assertEqual(song.remote_ref, "qq:0039MnYb0qxYhV")
+        self.assertEqual(song.file_path, "")
+
+    def test_artist_list_is_joined(self) -> None:
+        song = _song_from_search_item(
+            {"type": "netease", "id": 4875127, "name": "x",
+             "artist": ["成龙", "金喜善"]},
+            "netease",
+        )
+
+        self.assertIsNotNone(song)
+        self.assertEqual(song.artist, "成龙/金喜善")
+
+    def test_item_without_id_is_skipped(self) -> None:
+        self.assertIsNone(_song_from_search_item({"name": "x"}, "qq"))
+
+    def test_remote_ref_round_trip_uses_api_type_code(self) -> None:
+        self.assertEqual(remote_ref("netease", "4875127"), "wy:4875127")
+        self.assertEqual(_split_remote_ref("wy:4875127"), ("wy", "4875127"))
+
+
+class TestApiKeyHandling(unittest.TestCase):
+    def test_env_var_overrides_config_value(self) -> None:
+        with mock.patch.dict(os.environ, {API_KEY_ENV: "  from-env  "}):
+            self.assertEqual(get_api_key(), "from-env")
+
+    def test_missing_key_fails_before_any_request(self) -> None:
+        with mock.patch.dict(os.environ, {API_KEY_ENV: ""}), \
+                mock.patch.object(music_provider.cfg, "get", return_value=""):
+            with self.assertRaises(_SourceError) as ctx:
+                _api_get("search", name="x")
+
+        self.assertEqual(ctx.exception.category, "config")
+        self.assertIn("API KEY", ctx.exception.detail)
+
+    def test_redact_strips_key_from_message(self) -> None:
+        self.assertEqual(_redact("GET /api?key=abc123&x=1 failed", "abc123"),
+                         "GET /api?key=***&x=1 failed")
 
 
 if __name__ == "__main__":

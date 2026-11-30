@@ -1,197 +1,94 @@
-# 线上音乐搜索接口说明
+# 线上音乐接口说明（明月浩空 myhkw.cn）
 
-本软件不绑定单一接口站点。所有站点都实现了同一套“maicong/music”风格接口，
-站点清单维护在 `app/services/music_provider.py` 的 `SOURCES` 中，**新增站点只需加一条记录**。
+在线搜索、试听与下载统一走付费接口 **明月浩空音乐**（https://s.myhkw.cn/）。
+下面的参数与返回字段都按实测整理。
 
-## 已接入的站点
+## API KEY（重要）
 
-| id | 地址 | 已知可用平台 |
+密钥是**用户自己的付费凭证**，代码里不硬编码、仓库里也不应出现。读取顺序：
+
+1. 环境变量 `MYHKW_API_KEY`
+2. 本机配置文件 `~/.lunaplayer/config.json` 里的 `myhkw_api_key`
+   （在应用内 “设置 → 在线音乐” 填写）
+
+两者都没有时，搜索会直接提示“未配置 API KEY”，**不发出任何请求**。
+错误信息与日志中的密钥会被替换成 `***`（`_redact()`），防止泄露到日志或截图。
+
+## 接口一览
+
+| 用途 | 地址 | 关键参数 |
 | --- | --- | --- |
-| `imfang` | `https://m.imfang.net/` | 网易云、QQ |
-| `iqwq` | `https://music.iqwq.cn/` | 网易云 |
+| 搜索 | `https://myhkw.cn/open/music/search` | `name`、`type`、`page`、`limit`、`format=1` |
+| 歌曲信息 | `https://myhkw.cn/open/music/info` | `id`、`type`、`url=1`、`pic=1`、`lrc=1` |
+| MP3 地址 | `https://myhkw.cn/open/music/url` | `id`、`type` |
+| 歌词 | `https://myhkw.cn/open/music/lrc` | `id`、`type` |
+| 封面 | `https://myhkw.cn/open/music/pic` | `id`、`type` |
 
-> 旧接口 `https://music.90svip.cn/` 已无法连接，已从列表中移除。
-> 界面选择“自动选择”时按上表顺序尝试，某个站点失败会自动切换到其余站点。
+请求方式 GET/POST，所有接口都要带 `key=<用户密钥>`。
+统一返回 `code`（1 成功 / 0 失败）、`msg`、`data`。
 
-## 数据格式
-### 列表
-请求方法：POST+XHR
+平台代码 `type`：`wy`（网易，界面 id `netease`）、`qq`（QQ）。
 
-数据类型：application/x-www-form-urlencoded; charset=UTF-8
+## 搜索
 
-返回类型：application/json
-
-input: 用户输入
-
-filter：过滤类型，如name, id等。本软件仅实现name
-
-type：提供商。接口支持 netease（网易）、qq、kugou（酷狗）、kuwo（酷我），
-但界面上只保留**网易**与**QQ**两个入口——酷狗两边都返回 404，酷我拿不到可用直链。
-
-page： 页数
-
-各站点对平台的覆盖并不完整（见上表），代码用 `MusicSource.supports` 标注，
-搜索时自动跳过不支持该平台的站点。
-
-### 歌曲/歌词/封面(url/lrc/pic)
-请求方法：GET
-
-数据格式：见下面请求示例-请求列表-返回数据部分
-
-所有歌曲以mp3格式返回
-
-歌曲和封面均会重定向
-
-新站点返回的是各平台 CDN 直链（网易为 `http://music.163.com/song/media/outer/url?id=xxx.mp3`，
-QQ 为 `.m4a`），无版权 / 需 VIP 的歌曲会返回站点错误页或 403，下载时会校验响应内容。
-
-## 请求示例
-
-### 请求列表
-
-**请求代码**（以 `https://m.imfang.net/` 为例，其余站点把域名换掉即可）
-
-```powershell
-$session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-$session.UserAgent = "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36 Edg/127.0.0.0"
-Invoke-WebRequest -UseBasicParsing -Uri "https://m.imfang.net/" `
--Method "POST" `
--WebSession $session `
--Headers @{
-"authority"="m.imfang.net"
-  "method"="POST"
-  "path"="/"
-  "scheme"="https"
-  "accept"="application/json, text/javascript, */*; q=0.01"
-  "accept-encoding"="gzip, deflate, br, zstd"
-  "accept-language"="zh-CN,zh-TW;q=0.9,zh;q=0.8,en-US;q=0.7,en;q=0.6"
-  "dnt"="1"
-  "origin"="https://m.imfang.net" # Important
-  "priority"="u=1, i"
-  "referer"="https://m.imfang.net/?name=Test&type=netease" # Important
-  "sec-ch-ua"="`"Not)A;Brand`";v=`"99`", `"Microsoft Edge`";v=`"127`", `"Chromium`";v=`"127`""
-  "sec-ch-ua-mobile"="?1"
-  "sec-ch-ua-platform"="`"Android`""
-  "sec-fetch-dest"="empty"
-  "sec-fetch-mode"="cors"
-  "sec-fetch-site"="same-origin"
-  "x-requested-with"="XMLHttpRequest" # Important
-} `
--ContentType "application/x-www-form-urlencoded; charset=UTF-8" `
--Body "input=Test&filter=name&type=netease&page=1"
+```
+GET https://myhkw.cn/open/music/search?key=<KEY>&name=晴天&type=qq&page=1&limit=10&format=1
 ```
 
-**返回数据**
-
-```json5
+```json
 {
+  "code": 1,
+  "msg": "获取成功",
   "data": [
-    {
-      "type": "netease",
-      "link": "http://music.163.com/#/song?id=3336542475",
-      "songid": 3336542475,
-      "title": "TEST ME",              // 旧站字段名为 name
-      "author": "ちゃんみな",           // 旧站字段名为 artist
-      "url": "http://music.163.com/song/media/outer/url?id=3336542475.mp3", // 音频直链
-      "lrc": "[00:00.000] 作曲 : ちゃんみな\n[00:01.000] 作词 : ...",       // 内嵌歌词文本；旧站为歌词 URL
-      "pic": "http://p1.music.126.net/xxx/xxx.jpg?param=300x300"            // 封面；旧站字段名为 cover
-    },
-    {
-      "type": "netease",
-      "link": "http://music.163.com/#/song?id=1822070830",
-      "songid": 1822070830,
-      "title": "TEST",
-      "author": "邓典果DDG",
-      "url": "http://music.163.com/song/media/outer/url?id=1822070830.mp3",
-      "lrc": "[00:00.000] 作词 : 邓典果DDG\n[00:01.000] 作曲 : 邓典果DDG",
-      "pic": "http://p1.music.126.net/xxx/xxx.jpg?param=300x300"
-    }
-    // 以下省略
-  ],
-  "code": 200,
-  "error": ""
+    {"type": "qq", "id": "0039MnYb0qxYhV", "name": "晴天",
+     "album": "叶惠美", "artist": "周杰伦", "pic_id": "000MkMni19ClKG"}
+  ]
 }
 ```
 
-### 请求歌词
+- 搜索结果**不含** MP3 地址和歌词，只有 id。
+- `artist` 可能是字符串，也可能是字符串数组（多歌手），后者代码用 `/` 拼接。
 
-当前接入的两个站点直接把歌词**内嵌在搜索结果的 `lrc` 字段**里，无需再发请求，
-代码会把它写成与音频同名的 `.lrc` 文件。
+## 歌曲信息（解析地址 + 歌词）
 
-下面这种「`lrc` 是 URL」的形态仍然被兼容（旧站即如此），此时用 GET 抓取：
+```
+GET https://myhkw.cn/open/music/info?key=<KEY>&id=0039MnYb0qxYhV&type=qq&url=1&pic=1&lrc=1
+```
 
-**请求代码**（`<站点>` 与签名参数由该站点的搜索结果给出）
-
-```powershell
-$session = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-$session.UserAgent = "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36 Edg/127.0.0.0"
-Invoke-WebRequest -UseBasicParsing -Uri "<站点>/api.php?get=lrc&type=qq&id=004Y6ZHz2Yaj1X&sign=696fBRAN6JUZA&t=1782019544" `
--WebSession $session `
--Headers @{
-"authority"="music.90svip.cn"
-  "method"="GET"
-  "path"="/api.php?get=lrc&type=qq&id=004Y6ZHz2Yaj1X&sign=696fBRAN6JUZA&t=1782019544"
-  "scheme"="https"
-  "accept"="*/*"
-  "accept-encoding"="gzip, deflate, br, zstd"
-  "accept-language"="zh-CN,zh-TW;q=0.9,zh;q=0.8,en-US;q=0.7,en;q=0.6"
-  "dnt"="1"
-  "priority"="u=1, i"
-  "referer"="<站点>/?name=Test&type=qq"
-  "sec-ch-ua"="`"Not)A;Brand`";v=`"99`", `"Microsoft Edge`";v=`"127`", `"Chromium`";v=`"127`""
-  "sec-ch-ua-mobile"="?1"
-  "sec-ch-ua-platform"="`"Android`""
-  "sec-fetch-dest"="empty"
-  "sec-fetch-mode"="cors"
-  "sec-fetch-site"="same-origin"
+```json
+{
+  "code": 1,
+  "msg": "获取成功",
+  "data": {
+    "name": "晴天", "album": "叶惠美", "artist": "周杰伦",
+    "picid": "000MkMni19ClKG",
+    "url": "https://aqqmusic.tc.qq.com/M800003Qui1q2u1Zho.mp3?guid=…&vkey=…",
+    "pic": "https://y.gtimg.cn/music/photo_new/T002R800x800M000000MkMni19ClKG.jpg?max_age=2592000",
+    "lrc": "[ti:晴天]\n[ar:周杰伦]\n[al:叶惠美]\n…"
+  }
 }
 ```
 
-**返回数据**
+一次请求即可拿到 MP3 地址 + 歌词 + 封面，所以程序只在**用户真正使用某首歌时**
+（加入播放列表 / 下载）才调用它，不给每条搜索结果都花一次额度。
 
-```
-[ti:Test]
-[ar:Timmies]
-[al:Test]
-[by:]
-[offset:0]
-[00:00.00]Test - timmies
-[00:01.16]Lyrics by：Timmies
-[00:02.32]Composed by：Timmies
-[00:03.48]You know my friends tryna tell me that I drink too much
-[00:07.15]I know they're right but right now it feels good
-[00:11.20]Yeah everyone's tryna tell me I go out too much
-[00:14.92]But they don't know that it's all about you
-[00:19.19]I feel good I'm all right
-[00:23.41]It's 2 AM and I wonder where you are
-[00:26.64]If I could turn back time
-[00:31.12]We be more than a beautiful scar
-[00:34.78]Now I find myself at night out of place
-[00:38.99]Looking for your eyes in the crowd
-[00:42.41]I'ma break my plans tonight go to space
-[00:46.71]Leaving all my troubles behind
-[00:49.87]You know my friends tryna tell me that I drink too much
-[00:53.55]I know they're right but right now it feels good
-[00:57.59]Yeah everyone's tryna tell me I go out too much
-[01:01.30]But they don't know that it's all about you
-[01:22.89]I saw you on my mind
-[01:27.16]You pull me back when I try to move on
-[01:30.50]Fallen through a thousand times
-[01:34.98]Been drinking about you since you've been gone
-[01:38.59]Now I find myself at night out of place
-[01:42.78]Looking for your eyes in the crowd
-[01:46.05]I'ma break my plans tonight go to space
-[01:50.61]Leaving all my troubles behind
-[01:53.76]You know my friends tryna tell me that I drink too much
-[01:57.43]I know they're right but right now it feels good
-# 以下省略
-```
+`url` 中的 `vkey` 是临时签名（缓存约 5 小时），过期后重新解析即可。
+
+## 程序内的调用流程
+
+1. `search()`：只解析列表，生成 `Song(remote_ref="<type>:<id>")`，`file_path` 为空。
+2. `resolve(song)`：调 `info`，填入 `file_path`（MP3 地址）与 `lyrics_text`。
+3. `download(song, dir)`：未解析时先自动解析再下载；歌词由 `download_lyrics()` 写成同名 `.lrc`。
+
+## 平台
+
+界面只保留 **网易云** 与 **QQ**。接口本身还支持 `kw`（酷我）、`kg`（酷狗）、`mg`（咪咕）、
+`qi`（千千），需要时在 `PLATFORM_TYPES` 与 `PLATFORMS` 中各加一行即可。
 
 ## 已知限制
 
-- 各站点对平台的覆盖不完整（如 `imfang` 搜不到酷我、`iqwq` 不支持 QQ），
-  搜索时会跳过不支持该平台的站点。
-- 酷狗（两个站点都 404）与酷我（无可用直链）已从平台入口中移除。
-- 音频直链由各平台 CDN 给出，无版权 / 需 VIP 的歌曲会返回错误页或 403。
-  下载时会校验响应内容，命中错误页会提示“该歌曲无版权或链接已失效”，
-  不会把网页存成音频文件。
+- 额度按请求计费：搜索一次算一次，解析/下载每首再各算一次，因此列表不做实时解析。
+- `code=0` 时 `msg` 是中文说明（密钥无效、可用次数不足、无版权等），界面原样展示。
+- 无版权或需要 VIP 的歌曲 `url` 可能为空、或下载下来是网页；下载时会校验响应内容，
+  命中网页会提示“该歌曲无版权或链接已失效”，不会把错误页存成音频文件。
+

@@ -30,13 +30,13 @@ class Song:
     duration: float = 0.0  # Duration in seconds.
     file_path: str = ""
     file_format: str = ""
-    lrc_url: str = ""  # Online lyrics URL (empty for local songs).
-    lyrics_text: str = ""  # Inline LRC text when the search API embeds it.
+    lyrics_text: str = ""  # Inline LRC text from the online search API.
+    remote_ref: str = ""  # Provider handle ("<type>:<id>") for online results.
 
     def __post_init__(self) -> None:
         """Normalise string fields to avoid accidental None."""
         for field_name in ("title", "artist", "album", "file_path", "file_format",
-                           "lrc_url", "lyrics_text"):
+                           "lyrics_text", "remote_ref"):
             value = getattr(self, field_name)
             if value is None:
                 object.__setattr__(self, field_name, "")

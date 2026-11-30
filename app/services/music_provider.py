@@ -1,45 +1,50 @@
 """
 MusicProvider – online music search & download.
 
-The sites we talk to expose the *maicong/music* style search interface: a
-single POST endpoint that answers ``{"code": 200, "data": [...]}``.  Several
-mirrors run the very same code, so the mirror list is **data, not logic**:
-append a :class:`MusicSource` to :data:`SOURCES` to add another site, and the
-UI/fallback machinery picks it up automatically.
+Talks to the paid, key-protected 明月浩空 (myhkw.cn) open API::
 
-All I/O runs in background QThreads; every search tries the selected mirror
-first and silently falls back to the other mirrors when it is down, which is
-what makes the feature survive a single site going away.
+    GET https://myhkw.cn/open/music/search?key=…&name=…&type=wy&page=1&limit=10&format=1
+    GET https://myhkw.cn/open/music/info?key=…&id=…&type=…&url=1&pic=1&lrc=1
+
+Search only returns ids, so a second ``info`` call resolves the MP3 address
+and the lyrics.  That call is made lazily — when the user actually adds the
+song to the playlist or downloads it — because the API is billed per request.
+
+The key belongs to the user, never to the repository: it is read from the
+user config file (设置 → 在线音乐) or the ``MYHKW_API_KEY`` environment
+variable and is redacted from every error message we surface or log.
 """
 
 from __future__ import annotations
 
-import logging, re
-from dataclasses import dataclass
+import logging, os, re
 from pathlib import Path
-from typing import Callable
-from urllib.parse import quote, unquote, urlencode, urljoin
+from urllib.parse import unquote
 
 import urllib3
 from PySide6.QtCore import QObject, QThread, Signal
 
 from app.models.song import Song
+from app.services import config as cfg
 
 logger = logging.getLogger(__name__)
 
 UA = ("Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) "
       "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Mobile Safari/537.36")
-HTTP = urllib3.PoolManager(timeout=20.0, retries=3, maxsize=10)
+HTTP = urllib3.PoolManager(timeout=20.0, retries=2, maxsize=10)
 
-# Platform ids are what the search API expects in ``type``.
-# Only the platforms that current mirrors still serve are exposed in the UI;
-# kugou/kuwo return no usable results or links, so they are left out.
+API_BASE = "https://myhkw.cn/open/music/"
+API_KEY_SETTING = "myhkw_api_key"
+API_KEY_ENV = "MYHKW_API_KEY"
+SEARCH_LIMIT = 10
+
+# UI platform id -> the ``type`` code expected by the API.
+PLATFORM_TYPES = {"netease": "wy", "qq": "qq"}
+
 PLATFORMS: tuple[tuple[str, str], ...] = (
     ("netease", "网易云音乐"),
     ("qq", "QQ音乐"),
 )
-
-AUTO_SITE = "auto"
 
 _CONTENT_TYPE_FORMATS = {
     "audio/aac": "aac",
@@ -66,108 +71,31 @@ _FORMAT_ALIASES = {
 
 
 # ---------------------------------------------------------------------------
-# Search mirrors (data-driven)
+# API access (key handling + one thin request helper)
 # ---------------------------------------------------------------------------
 
-def _abs(url: str, base_url: str) -> str:
-    if not url or url.startswith(("http://", "https://")):
-        return url
-    return urljoin(base_url, url)
+def get_api_key() -> str:
+    """Return the user's API key (env var wins over the config file).
 
-
-def _to_seconds(value: object) -> float:
-    try:
-        return float(value or 0)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _build_song(item: dict, base_url: str) -> Song | None:
-    """Map one search result to a :class:`Song`.
-
-    Mirrors differ slightly in field names (``name``/``artist`` vs
-    ``title``/``author``) and in how they ship the lyrics: some return inline
-    LRC text, older ones a URL.  Both shapes are accepted here so one parser
-    covers the whole family of sites.
+    The key is deliberately *not* a constant here: shipping it in the source
+    would publish a paid credential to everyone with the repository.
     """
-    title = (item.get("title") or item.get("name") or "").strip()
-    if not title:
-        return None
-    lrc_raw = str(item.get("lrc") or "").strip()
-    lyrics_text = lrc_raw if lrc_raw.startswith("[") else ""
-    # Format is left empty — it is detected from the actual file content at
-    # download time (_select_audio_format) or at play time (audio engine).
-    return Song(
-        title=title,
-        artist=(item.get("author") or item.get("artist") or "").strip() or "未知艺术家",
-        album=(item.get("album") or "").strip(),
-        file_path=_abs(str(item.get("url") or ""), base_url),
-        file_format="",
-        duration=_to_seconds(item.get("duration")),
-        lrc_url="" if lyrics_text else _abs(lrc_raw, base_url),
-        lyrics_text=lyrics_text,
-    )
+    return (os.environ.get(API_KEY_ENV) or cfg.get(API_KEY_SETTING, "") or "").strip()
 
 
-@dataclass(frozen=True)
-class MusicSource:
-    """One search-API mirror.
-
-    ``supports`` lists the platforms the site is known to answer for; it is a
-    hint used to pick mirrors and to skip requests that are known to fail.
-    ``parse`` lets a site with a different JSON shape plug in its own mapper.
-    """
-
-    id: str
-    name: str
-    base_url: str
-    supports: tuple[str, ...]
-    parse: Callable[[dict, str], Song | None] = _build_song
+def _redact(text: str, key: str) -> str:
+    """Strip the API key out of messages that may echo the request URL."""
+    return text.replace(key, "***") if key else text
 
 
-SOURCES: tuple[MusicSource, ...] = (
-    MusicSource("imfang", "imfang", "https://m.imfang.net/", ("netease", "qq")),
-    MusicSource("iqwq", "iqwq", "https://music.iqwq.cn/", ("netease",)),
-)
-
-SITE_OPTIONS: tuple[tuple[str, str], ...] = (
-    (AUTO_SITE, "自动选择"),
-    *((source.id, source.name) for source in SOURCES),
-)
+def remote_ref(platform: str, track_id: str) -> str:
+    """Opaque ``"<type>:<id>"`` handle used to resolve a song later."""
+    return f"{PLATFORM_TYPES.get(platform, platform)}:{track_id}"
 
 
-def get_source(source_id: str) -> MusicSource | None:
-    """Return the mirror with *source_id*, or ``None``."""
-    return next((source for source in SOURCES if source.id == source_id), None)
-
-
-def candidate_sources(platform: str, site_id: str = AUTO_SITE) -> list[MusicSource]:
-    """Mirrors to try for *platform*, most preferred first.
-
-    The user-selected mirror comes first, followed by the remaining mirrors,
-    so a dead or degraded site is compensated for by the others.
-    """
-    preferred = get_source(site_id)
-    if preferred is None:
-        ordered = list(SOURCES)
-    else:
-        ordered = [preferred, *(source for source in SOURCES if source is not preferred)]
-    supported = [source for source in ordered if platform in source.supports]
-    # Unknown platform: still try every mirror rather than refusing outright,
-    # because "supports" is only a hint captured when the site was added.
-    return supported or ordered
-
-
-def _search_headers(source: MusicSource, referer: str) -> dict:
-    return {
-        "User-Agent": UA,
-        "Accept": "application/json, text/javascript, */*; q=0.01",
-        "Accept-Encoding": "gzip, deflate",
-        "Origin": source.base_url.rstrip("/"),
-        "Referer": referer,
-        "X-Requested-With": "XMLHttpRequest",
-        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-    }
+def _split_remote_ref(ref: str) -> tuple[str, str]:
+    api_type, _, track_id = ref.partition(":")
+    return api_type, track_id
 
 
 def _media_headers() -> dict:
@@ -291,7 +219,7 @@ def _looks_like_web_page(headers: object, first_chunk: bytes) -> bool:
 # ---------------------------------------------------------------------------
 
 class _SourceError(Exception):
-    """One mirror failed; the caller may try the next one."""
+    """One API request failed."""
 
     def __init__(self, category: str, detail: str) -> None:
         super().__init__(detail)
@@ -313,6 +241,8 @@ class _Worker(QThread):
     def run(self) -> None:
         try:
             self.run_task()
+        except _SourceError as exc:
+            self.error.emit(exc.category, exc.detail)
         except urllib3.exceptions.MaxRetryError:
             logger.exception("%s failed (network)", type(self).__name__)
             self.error.emit("network", "无法连接到服务器，请检查网络")
@@ -325,66 +255,114 @@ class _Worker(QThread):
             self.error.emit("server", str(exc))
 
 
+def _describe_error_body(resp: object, key: str) -> str:
+    """Best-effort summary of a non-200 body.
+
+    The API answers with an HTML error page on server errors, so surface its
+    title (``系统发生错误``) instead of leaving the user with a bare "HTTP 500".
+    """
+    try:
+        text = resp.data.decode("utf-8", errors="replace")  # type: ignore[attr-defined]
+    except (AttributeError, UnicodeError):
+        return ""
+    match = re.search(r"<title>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+    summary = match.group(1) if match else re.sub(r"<[^>]+>", " ", text)
+    summary = re.sub(r"\s+", " ", _redact(summary, key)).strip()
+    return f": {summary[:80]}" if summary else ""
+
+
+def _api_get(path: str, **params: object) -> dict:
+    """GET one API endpoint and return its parsed JSON payload.
+
+    ``code`` is 1 on success; any other value comes with a human readable
+    ``msg`` (bad key, quota exhausted, no rights, ...) that we pass through.
+    """
+    key = get_api_key()
+    if not key:
+        raise _SourceError("config", "未配置 API KEY，请在 “设置 → 在线音乐” 中填写")
+    params["key"] = key
+    try:
+        resp = HTTP.request("GET", API_BASE + path, fields=params,
+                            headers=_media_headers())
+    except (urllib3.exceptions.HTTPError, OSError) as exc:
+        # urllib3 puts the full request URL (key included) into its messages.
+        raise _SourceError("network", _redact(str(exc), key)) from None
+    if resp.status != 200:
+        raise _SourceError("server", f"HTTP {resp.status}{_describe_error_body(resp, key)}")
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise _SourceError("server", "返回数据格式异常") from exc
+    if not isinstance(payload, dict):
+        raise _SourceError("server", "返回数据格式异常")
+    if payload.get("code") != 1:
+        raise _SourceError("server", str(payload.get("msg") or "未知错误"))
+    return payload
+
+
+def _song_from_search_item(item: dict, platform: str) -> Song | None:
+    """Build a not-yet-resolved :class:`Song` from one search result."""
+    title = str(item.get("name") or "").strip()
+    track_id = str(item.get("id") or "").strip()
+    if not title or not track_id:
+        return None
+    artist = item.get("artist")
+    if isinstance(artist, list):
+        artist = "/".join(str(part) for part in artist)
+    return Song(
+        title=title,
+        artist=str(artist or "").strip() or "未知艺术家",
+        album=str(item.get("album") or "").strip(),
+        remote_ref=remote_ref(str(item.get("type") or platform), track_id),
+    )
+
+
 class _SearchWorker(_Worker):
     task_done = Signal(list)   # List[Song]
 
     def __init__(self, keyword: str, page: int, platform: str,
-                 sources: list[MusicSource], parent: QObject | None = None) -> None:
+                 parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._keyword = keyword
-        self._page = page
-        self._platform = platform
-        self._sources = sources
+        self._keyword, self._page, self._platform = keyword, page, platform
 
     def run_task(self) -> None:
-        failures: list[tuple[str, str]] = []
-        answered = False
-        for source in self._sources:
-            try:
-                songs = self._search(source)
-            except _SourceError as exc:
-                logger.warning("search via %s failed: %s", source.id, exc.detail)
-                failures.append((exc.category, f"{source.name}: {exc.detail}"))
-                continue
-            answered = True
-            if songs:
-                if source is not self._sources[0]:
-                    logger.info("search served by fallback mirror %s", source.id)
-                self.task_done.emit(songs)
-                return
-        if answered:
-            # A mirror answered — there simply was no match.
-            self.task_done.emit([])
-            return
-        category = "network" if all(cat == "network" for cat, _ in failures) else "server"
-        self.error.emit(category, "；".join(text for _, text in failures) or "未知错误")
-
-    def _search(self, source: MusicSource) -> list[Song]:
-        params = {"input": self._keyword, "filter": "name",
-                  "type": self._platform, "page": self._page}
-        referer = f"{source.base_url}?name={quote(self._keyword, safe='')}&type={self._platform}"
-        try:
-            resp = HTTP.request("POST", source.base_url,
-                                headers=_search_headers(source, referer),
-                                body=urlencode(params))
-        except (urllib3.exceptions.HTTPError, OSError) as exc:
-            raise _SourceError("network", "无法连接") from exc
-        if resp.status != 200:
-            raise _SourceError("server", f"HTTP {resp.status}")
-        try:
-            payload = resp.json()
-        except ValueError as exc:
-            raise _SourceError("server", "返回数据格式异常") from exc
-        if not isinstance(payload, dict):
-            raise _SourceError("server", "返回数据格式异常")
-        if payload.get("code") != 200:
-            raise _SourceError(
-                "server", str(payload.get("error") or payload.get("code") or "未知错误"))
+        payload = _api_get("search", name=self._keyword,
+                           type=PLATFORM_TYPES.get(self._platform, self._platform),
+                           page=self._page, limit=SEARCH_LIMIT, format=1)
         items = payload.get("data")
         if not isinstance(items, list):
-            return []
-        return [song for item in items
-                if isinstance(item, dict) and (song := source.parse(item, source.base_url))]
+            self.task_done.emit([])
+            return
+        self.task_done.emit([
+            song for item in items
+            if isinstance(item, dict)
+            and (song := _song_from_search_item(item, self._platform))
+        ])
+
+
+class _ResolveWorker(_Worker):
+    """Fill a search result with its MP3 address and lyrics."""
+
+    task_done = Signal(object)   # Song
+
+    def __init__(self, song: Song, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._song = song
+
+    def run_task(self) -> None:
+        api_type, track_id = _split_remote_ref(self._song.remote_ref)
+        payload = _api_get("info", id=track_id, type=api_type, url=1, pic=1, lrc=1)
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise _SourceError("server", "返回数据格式异常")
+        url = str(data.get("url") or "").strip()
+        if not url:
+            raise _SourceError("server", "该歌曲没有可用的播放地址")
+        self._song.file_path = url
+        self._song.lyrics_text = str(data.get("lrc") or "").strip()
+        if data.get("album"):
+            self._song.album = str(data["album"]).strip()
+        self.task_done.emit(self._song)
 
 
 class _DownloadWorker(_Worker):
@@ -430,40 +408,17 @@ class _DownloadWorker(_Worker):
         self.task_done.emit(str(save_path), file_format)
 
 
-class _LyricsWorker(_Worker):
-    task_done = Signal(str)   # saved .lrc path when saving; otherwise LRC text
-    def __init__(self, lrc_url: str, save_path: str | None = None,
-                 parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self._lrc_url = lrc_url
-        self._save_path = save_path
-
-    def run_task(self) -> None:
-        resp = HTTP.request("GET", self._lrc_url, headers=_media_headers())
-        if resp.status == 200:
-            text = resp.data.decode("utf-8", errors="replace")
-            if self._save_path:
-                # Persist the LRC next to the audio download (same base name)
-                # so the lyrics window can find it at play time.
-                path = Path(self._save_path)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding="utf-8")
-                self.task_done.emit(str(path))
-            else:
-                self.task_done.emit(text)
-        else:
-            self.error.emit("server", f"HTTP {resp.status}")
-
-
 # ===================================================================
 # MusicProvider – main-thread API
 # ===================================================================
 
 class MusicProvider(QObject):
-    """Search, download & lyrics.  All operations are async (QThread)."""
+    """Search, resolve, download & lyrics.  All operations are async."""
 
-    results_ready = Signal(list)        # List[Song]
+    results_ready = Signal(list)        # List[Song] (not yet resolved)
     search_error = Signal(str, str)   # (category, detail)
+    song_resolved = Signal(object)    # Song with file_path + lyrics_text filled
+    resolve_error = Signal(object, str)   # Song, message
     download_ready = Signal(object, str)  # Song, local_path
     download_error = Signal(object, str)  # Song, message
     lyrics_ready = Signal(str)
@@ -479,55 +434,60 @@ class MusicProvider(QObject):
         w.finished.connect(lambda: self._workers.remove(w))
         w.start()
 
-    def search(self, keyword: str, page: int = 1,
-               source: str = "netease", site: str = AUTO_SITE) -> None:
-        """Search *keyword*, falling back to other mirrors on failure."""
-        sources = candidate_sources(source, site)
-        w = _SearchWorker(keyword, page, source, sources, self)
+    def search(self, keyword: str, page: int = 1, source: str = "netease") -> None:
+        w = _SearchWorker(keyword, page, source, self)
         w.task_done.connect(self.results_ready.emit)
         w.error.connect(self.search_error.emit)
         self._run(w)
 
+    def resolve(self, song: Song) -> None:
+        """Fetch the MP3 address + lyrics for a search result.
+
+        Search results only carry an id, so playback needs this call first.
+        """
+        w = _ResolveWorker(song, self)
+        w.task_done.connect(self.song_resolved.emit)
+        w.error.connect(lambda cat, msg: self.resolve_error.emit(song, msg))
+        self._run(w)
+
     def download(self, song: Song, save_dir: str) -> None:
+        if not song.file_path:
+            if not song.remote_ref:
+                self.download_error.emit(song, "歌曲缺少下载地址")
+                return
+            w = _ResolveWorker(song, self)
+            w.task_done.connect(lambda resolved: self._download_resolved(resolved, save_dir))
+            w.error.connect(lambda cat, msg: self.download_error.emit(song, msg))
+            self._run(w)
+            return
+        self._download_resolved(song, save_dir)
+
+    def _download_resolved(self, song: Song, save_dir: str) -> None:
         safe_name = _sanitise(f"{song.artist} - {song.title}") or song.title
         w = _DownloadWorker(song.file_path, save_dir, safe_name, song.file_format, self)
         w.task_done.connect(lambda p, fmt: self._on_download_done(song, p, fmt))
         w.error.connect(lambda cat, msg: self.download_error.emit(song, msg))
         self._run(w)
 
-    def fetch_lyrics(self, lrc_url: str) -> None:
-        w = _LyricsWorker(lrc_url, parent=self)
-        w.task_done.connect(self.lyrics_ready.emit)
-        w.error.connect(lambda cat, msg: self.lyrics_error.emit(cat, msg))
-        self._run(w)
-
     def download_lyrics(self, song: Song, save_dir: str) -> None:
-        """Save the lyrics of *song* as a ``.lrc`` file next to the audio.
+        """Save the lyrics shipped by the API as a ``.lrc`` file.
 
         The file uses the same base name as the audio download
         (``<artist> - <title>.lrc``) so the lyrics window can find it via
-        ``Path(song.file_path).with_suffix(".lrc")`` at play time.  Mirrors
-        that embed the lyrics in the search response are written directly —
-        only URL-based lyrics need a network round-trip.
+        ``Path(song.file_path).with_suffix(".lrc")`` at play time.
         """
+        if not song.lyrics_text:
+            self.lyrics_error.emit("server", "该歌曲没有歌词")
+            return
         safe_name = _sanitise(f"{song.artist} - {song.title}") or song.title
-        save_path = str(Path(save_dir) / f"{safe_name}.lrc")
-        if song.lyrics_text:
-            path = Path(save_path)
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(song.lyrics_text, encoding="utf-8")
-            except OSError as exc:
-                self.lyrics_error.emit("local", str(exc))
-                return
-            self.lyrics_ready.emit(str(path))
+        path = Path(save_dir) / f"{safe_name}.lrc"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(song.lyrics_text, encoding="utf-8")
+        except OSError as exc:
+            self.lyrics_error.emit("local", str(exc))
             return
-        if not song.lrc_url:
-            return
-        w = _LyricsWorker(song.lrc_url, save_path, self)
-        w.task_done.connect(self.lyrics_ready.emit)
-        w.error.connect(lambda cat, msg: self.lyrics_error.emit(cat, msg))
-        self._run(w)
+        self.lyrics_ready.emit(str(path))
 
     def _on_download_done(self, song: Song, local_path: str, file_format: str) -> None:
         song.file_format = file_format

@@ -48,6 +48,26 @@ class TestSearchPanel(unittest.TestCase):
 
         self.assertEqual(panel._download_btn.toolTip(), "将下载到 E:/Changed")
 
+    def test_search_button_always_requests_first_page(self) -> None:
+        """Regression: ``clicked`` passes its checked flag, which used to be
+        forwarded as the page number and produced ``page=0`` (HTTP 500)."""
+
+        class _RecordingProvider:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, int]] = []
+
+            def search(self, keyword: str, page: int = 1, source: str = "netease") -> None:
+                self.calls.append((keyword, page))
+
+        panel = SearchPanel()
+        provider = _RecordingProvider()
+        panel.set_search_provider(provider)
+        panel._search_input.setText("晴天")
+
+        panel._search_btn.click()
+
+        self.assertEqual(provider.calls, [("晴天", 1)])
+
     def test_display_results_emits_count_and_selection_signals(self) -> None:
         panel = SearchPanel()
         songs = [

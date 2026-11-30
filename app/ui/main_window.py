@@ -63,7 +63,7 @@ from app.paths import default_download_dir
 from app.services.audio_metadata import extract_cover_art, extract_song_metadata
 from app.ui.lyrics_window import LrcParser, LyricsWindow
 from app.ui.widgets import PlaylistWidget, SearchPanel, SongInfoDialog, Settings, SettingsDialog
-from app.services.music_provider import AUTO_SITE, MusicProvider
+from app.services.music_provider import MusicProvider
 import app.services.config as cfg
 
 logger = logging.getLogger(__name__)
@@ -299,6 +299,8 @@ class MainWindow(QMainWindow):
         self._download_dir: str = cfg.get("download_dir", str(default_download_dir()))
         self._search_panel.set_download_dir(self._download_dir)
         self._active_downloads: int = 0
+        # Search results whose playable address is still being fetched.
+        self._pending_playlist_adds: list[Song] = []
 
         # ---- Global shortcuts ----
         self._setup_shortcuts()
@@ -917,11 +919,12 @@ class MainWindow(QMainWindow):
         self._search_panel.download_requested.connect(self._on_search_download)
         self._search_panel.selection_changed.connect(self._on_search_selection_changed)
         self._search_panel.results_changed.connect(self._on_search_results_changed)
-        self._search_panel.site_changed.connect(self._on_search_site_changed)
 
         # -- Search provider --
         self._search_provider.results_ready.connect(self._search_panel.display_results)
         self._search_provider.search_error.connect(self._on_search_error)
+        self._search_provider.song_resolved.connect(self._on_search_song_resolved)
+        self._search_provider.resolve_error.connect(self._on_search_song_resolve_error)
         self._search_provider.download_ready.connect(self._on_download_ready)
         self._search_provider.download_error.connect(self._on_download_error)
         self._search_provider.lyrics_ready.connect(self._on_lyrics_ready)
@@ -1524,25 +1527,50 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_search_add_to_playlist(self, song: Song) -> None:
-        """Add a search result song to the current playlist."""
+        """Add a search result song to the current playlist.
+
+        Search results only carry a track id, so the playable address is
+        resolved first and the song is appended once it arrives.
+        """
+        if not song.file_path and song.remote_ref:
+            if song not in self._pending_playlist_adds:
+                self._pending_playlist_adds.append(song)
+                self._status_label.setText(f"正在获取播放地址: {song.title}…")
+                self._search_provider.resolve(song)
+            return
+        self._add_search_song(song)
+
+    def _add_search_song(self, song: Song) -> None:
+        """Append *song* to the playlist and report the outcome."""
         if self._append_unique_songs([song]) > 0:
             self._status_label.setText(f"已添加 '{song.title}' 到播放列表.")
         else:
             self._status_label.setText(f"'{song.title}' 已在播放列表中.")
 
     @Slot(object)
+    def _on_search_song_resolved(self, song: Song) -> None:
+        """A queued search result now has a playable address."""
+        if song in self._pending_playlist_adds:
+            self._pending_playlist_adds.remove(song)
+            self._add_search_song(song)
+
+    @Slot(object, str)
+    def _on_search_song_resolve_error(self, song: Song, message: str) -> None:
+        """Report a failed address lookup for a queued search result."""
+        if song in self._pending_playlist_adds:
+            self._pending_playlist_adds.remove(song)
+        self._status_label.setText(f"⚠ 无法获取播放地址 {song.title}: {message}")
+
+    @Slot(object)
     def _on_search_download(self, song: Song) -> None:
         """Download a search result song (async, multiple run in parallel).
 
-        When enabled in settings and the result exposes a lyrics URL, the
-        matching ``.lrc`` file is fetched in parallel so desktop lyrics work
-        as soon as the downloaded song is played.
+        The provider resolves the MP3 address first when the result is only
+        an id; the lyrics shipped with that response are written next to the
+        audio file once the download finishes.
         """
         self._active_downloads += 1
         self._search_provider.download(song, self._download_dir)
-        if self._download_lyrics and (song.lyrics_text or song.lrc_url):
-            self._active_downloads += 1
-            self._search_provider.download_lyrics(song, self._download_dir)
         self._status_label.setText(
             f"正在下载 ({self._active_downloads} 个活跃): {song.title}…")
 
@@ -1551,8 +1579,10 @@ class MainWindow(QMainWindow):
         """Display a friendly search error and update the search panel label."""
         if category == "network":
             friendly = "⚠ 网络连接失败，请检查网络后重试"
+        elif category == "config":
+            friendly = f"⚠ {message}"
         else:
-            friendly = f"⚠ 搜索服务暂时不可用 (HTTP {message})" if message.isdigit() else f"⚠ 搜索服务暂时不可用: {message}"
+            friendly = f"⚠ 搜索失败: {message}"
         self._status_label.setText(friendly)
         self._search_panel.display_error(friendly)
 
@@ -1562,9 +1592,14 @@ class MainWindow(QMainWindow):
         self._active_downloads = max(0, self._active_downloads - 1)
         song.file_path = str(Path(local_path).resolve())
         added = self._append_unique_songs([song])
+        lyrics_note = ""
+        if self._download_lyrics and song.lyrics_text:
+            self._search_provider.download_lyrics(song, self._download_dir)
+            lyrics_note = "（含歌词）"
         status = f"下载完成: {song.title}" if added > 0 else f"下载完成，播放列表中已存在: {song.title}"
         self._status_label.setText(
-            status + (f"  (剩余 {self._active_downloads} 个)" if self._active_downloads else "")
+            status + lyrics_note
+            + (f"  (剩余 {self._active_downloads} 个)" if self._active_downloads else "")
         )
 
     @Slot(object, str)
@@ -1577,21 +1612,14 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_lyrics_ready(self, lrc_path: str) -> None:
-        """A lyrics download finished – confirm via the status bar."""
-        self._active_downloads = max(0, self._active_downloads - 1)
-        name = Path(lrc_path).name
-        self._status_label.setText(
-            f"歌词已下载: {name}"
-            + (f"  (剩余 {self._active_downloads} 个)" if self._active_downloads else ""))
+        """Lyrics were saved next to the downloaded audio."""
+        self._status_label.setText(f"歌词已保存: {Path(lrc_path).name}")
 
     @Slot(str, str)
     def _on_lyrics_error(self, category: str, message: str) -> None:
-        """Display a lyrics fetch error without failing the song download."""
+        """Lyrics are optional – report without failing the song download."""
         del category
-        self._active_downloads = max(0, self._active_downloads - 1)
-        self._status_label.setText(
-            f"⚠ 歌词下载失败: {message}"
-            + (f"  (剩余 {self._active_downloads} 个)" if self._active_downloads else ""))
+        self._status_label.setText(f"⚠ 歌词保存失败: {message}")
 
     @Slot()
     def _on_open_download_dir(self) -> None:
@@ -1822,15 +1850,26 @@ class MainWindow(QMainWindow):
         self._scan_append_mode = append
         self._music_scanner.scan_directory(directory)
 
+    @staticmethod
+    def _song_identity(song: Song) -> str:
+        """Stable key used for duplicate detection.
+
+        Online songs get a freshly signed URL on every resolve, so the track
+        handle is the only stable identity while ``file_path`` is empty or
+        keeps changing.
+        """
+        return song.remote_ref or song.file_path
+
     def _append_unique_songs(self, songs: list[Song]) -> int:
-        """Append songs whose file paths are not already in the active playlist."""
-        existing_paths = {song.file_path for song in self._playlist_manager.playlist}
+        """Append songs whose identity is not already in the active playlist."""
+        existing_keys = {self._song_identity(song) for song in self._playlist_manager.playlist}
         added = 0
         for song in songs:
-            if song.file_path in existing_paths:
+            key = self._song_identity(song)
+            if key in existing_keys:
                 continue
             self._playlist_manager.add_song(song)
-            existing_paths.add(song.file_path)
+            existing_keys.add(key)
             added += 1
         return added
 

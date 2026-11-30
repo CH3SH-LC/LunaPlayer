@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import Qt, Slot
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt, QUrl, Slot
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QColorDialog,
     QCheckBox,
@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 
 from app.models.song import PlayMode
 from app.paths import default_download_dir
+from app.services.music_provider import API_KEY_SETTING
 import app.services.config as cfg
 
 # ---------------------------------------------------------------------------
@@ -75,6 +76,7 @@ class Settings:
         default_play_mode: PlayMode = PlayMode.SEQUENTIAL,
         volume: int = _DEFAULT_VOLUME,
         close_to_tray: bool = True,
+        myhkw_api_key: str = "",
     ) -> None:
         self.download_dir = download_dir
         self.download_lyrics = download_lyrics
@@ -84,6 +86,7 @@ class Settings:
         self.default_play_mode = default_play_mode
         self.volume = volume
         self.close_to_tray = close_to_tray
+        self.myhkw_api_key = myhkw_api_key
 
     @classmethod
     def load(cls) -> Settings:
@@ -97,6 +100,7 @@ class Settings:
             default_play_mode=PlayMode(cfg.get(KEY_DEFAULT_PLAY_MODE, PlayMode.SEQUENTIAL)),
             volume=cfg.get(KEY_VOLUME, _DEFAULT_VOLUME),
             close_to_tray=cfg.get(KEY_CLOSE_TO_TRAY, True),
+            myhkw_api_key=cfg.get(API_KEY_SETTING, ""),
         )
 
     def save(self) -> None:
@@ -109,6 +113,7 @@ class Settings:
         cfg.set(KEY_DEFAULT_PLAY_MODE, int(self.default_play_mode))
         cfg.set(KEY_VOLUME, self.volume)
         cfg.set(KEY_CLOSE_TO_TRAY, self.close_to_tray)
+        cfg.set(API_KEY_SETTING, self.myhkw_api_key)
 
 
 # ===================================================================
@@ -125,7 +130,7 @@ class SettingsDialog(QDialog):
     def __init__(self, current: Settings, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("设置")
-        self.resize(720, 520)
+        self.resize(720, 600)
         self.setMinimumWidth(640)
         self.setMinimumHeight(460)
 
@@ -147,7 +152,7 @@ class SettingsDialog(QDialog):
         body_layout.addWidget(self._section_stack, 1)
 
         self._build_playback_page(current)
-        self._build_download_page(current)
+        self._build_online_download_page(current)
         self._build_interface_page(current)
         self._build_behavior_page(current)
 
@@ -224,12 +229,49 @@ class SettingsDialog(QDialog):
         layout.addStretch(1)
         self._add_section("播放", "默认播放方式和音量", page)
 
-    def _build_download_page(self, current: Settings) -> None:
-        """Build the download location and lyrics options section."""
-        page, layout = self._create_section_page(
-            "下载"
-            # "管理在线歌曲的默认保存目录，便于未来扩展下载队列和文件管理能力。",
+    def _build_online_download_page(self, current: Settings) -> None:
+        """Build the online music API + download section.
+
+        The API key and the download location belong together: searching,
+        playing and saving online songs all depend on the same provider.
+        """
+        page, layout = self._create_section_page("在线音乐与下载")
+
+        api_group = QGroupBox("音乐 API 设置")
+        api_layout = QVBoxLayout(api_group)
+
+        key_form = QFormLayout()
+        self._api_key_edit = QLineEdit(current.myhkw_api_key)
+        self._api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._api_key_edit.setPlaceholderText("粘贴 API KEY，例如 5e47b…")
+        key_form.addRow("API KEY:", self._api_key_edit)
+        api_layout.addLayout(key_form)
+
+        # hint = QLabel(
+        #     "密钥只写入本机的配置文件，不会随程序分发或被提交到仓库；"
+        #     "也可以设置环境变量 MYHKW_API_KEY 覆盖此处的值。"
+        # )
+        # hint.setWordWrap(True)
+        # hint.setStyleSheet("color: #83909E; font-size: 12px;")
+        # api_layout.addWidget(hint)
+
+        site_btn = QPushButton("打开 myhkw.cn 查看/购买密钥")
+        site_btn.clicked.connect(self._open_api_site)
+        api_layout.addWidget(site_btn, 0, Qt.AlignmentFlag.AlignLeft)
+
+        disclaimer = QLabel(
+            "说明：在线音乐功能通过第三方付费接口myhkw.cn实现，"
+            "本项目只用其实现在线搜索与下载等功能，<b>与其无任何关联</b>，也不随程序提供任何 API KEY。<br>"
+            "密钥由使用者自行申请、自行保管并承担其费用；搜索到的音频、歌词、封面等内容"
+            "版权归原平台及权利人所有，请遵守接口服务条款、平台规则与当地法律法规。<br>"
+            "接口的可用性、稳定性与数据准确性由第三方决定，本项目不作任何担保。"
         )
+        disclaimer.setObjectName("settingsDisclaimer")
+        disclaimer.setWordWrap(True)
+        disclaimer.setStyleSheet("color: #7F8C9A; font-size: 11px;")
+        api_layout.addWidget(disclaimer)
+
+        layout.addWidget(api_group)
 
         dl_group = QGroupBox("下载目录")
         dl_layout = QHBoxLayout(dl_group)
@@ -252,7 +294,12 @@ class SettingsDialog(QDialog):
         layout.addWidget(lrc_group)
 
         layout.addStretch(1)
-        self._add_section("下载", "歌曲下载位置与歌词", page)
+        self._add_section("在线音乐与下载", "接口密钥、下载目录与歌词", page)
+
+    @Slot()
+    def _open_api_site(self) -> None:
+        """Open the API provider's site in the browser."""
+        QDesktopServices.openUrl(QUrl("https://s.myhkw.cn/"))
 
     def _build_interface_page(self, current: Settings) -> None:
         """Build the interface-related section."""
@@ -365,6 +412,7 @@ class SettingsDialog(QDialog):
             default_play_mode=self._play_mode_combo.currentData(),
             volume=self._volume_spin.value(),
             close_to_tray=self._tray_cb.isChecked(),
+            myhkw_api_key=self._api_key_edit.text().strip(),
         )
         self._result.save()
         self.accept()
