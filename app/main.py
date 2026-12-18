@@ -104,6 +104,14 @@ def main() -> int:
         audio_engine=audio_engine,
         music_scanner=music_scanner,
     )
+
+    # Qt lazily initialises its multimedia backend and enumerates audio
+    # devices on first use, which blocks the calling thread for about a
+    # second on Windows.  Do it before showing the window so the UI never
+    # appears frozen and the first play() stays instant.  A worker thread
+    # cannot help here: PySide6 holds the GIL during device enumeration.
+    audio_engine.prewarm()
+
     window.show()
 
     favorites_manager.load_favorites()

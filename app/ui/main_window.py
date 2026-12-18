@@ -229,10 +229,8 @@ class MainWindow(QMainWindow):
     # Constants
     # ------------------------------------------------------------------
 
-    DEFAULT_WIDTH = 1280
-    DEFAULT_HEIGHT = 820
-    MIN_WIDTH = 960
-    MIN_HEIGHT = 620
+    DEFAULT_WIDTH, DEFAULT_HEIGHT = 1280, 820
+    MIN_WIDTH, MIN_HEIGHT = 960, 620
     SONG_INFO_MAX_WIDTH = 360
     PROGRESS_SLIDER_MIN_WIDTH = 260
     NAV_WIDTH = 188

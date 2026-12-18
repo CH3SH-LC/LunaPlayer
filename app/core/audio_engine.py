@@ -420,6 +420,9 @@ class AudioEngine(QObject):
         # -- audio output --
         self._sink: Optional[QAudioSink] = None
         self._sink_device: Optional[QIODevice] = None
+        # Tracks whether Qt's audio backend has been initialised once; used
+        # by prewarm() so it only runs before the first play().
+        self._audio_warmed: bool = False
 
         self._audio_format = QAudioFormat()
         self._audio_format.setSampleRate(TARGET_SAMPLE_RATE)
@@ -460,6 +463,28 @@ class AudioEngine(QObject):
     @property
     def volume(self) -> float:
         return self._volume
+
+    def prewarm(self) -> None:
+        """Initialise Qt's audio backend ahead of the first play().
+
+        The first QMediaDevices/QAudioSink use in a process lazily loads the
+        multimedia backend and opens the output device; on Windows this can
+        block the calling (GUI) thread for 1-2 seconds.  Running it once at
+        startup keeps the first play() from freezing the UI.  The temporary
+        sink is started with no PCM data, so it stays silent.
+        """
+        if self._audio_warmed:
+            return
+        self._audio_warmed = True
+        try:
+            QMediaDevices.defaultAudioOutput()
+            warm_sink = QAudioSink(self._audio_format, self)
+            warm_sink.setVolume(0.0)
+            warm_sink.start()
+            warm_sink.stop()
+            warm_sink.deleteLater()
+        except Exception:
+            logger.exception("Audio prewarm failed")
 
     # ------------------------------------------------------------------
     # Playback controls (main thread only)
@@ -646,16 +671,19 @@ class AudioEngine(QObject):
             self._audio_format.setChannelCount(TARGET_CHANNELS)
             self._audio_format.setSampleFormat(TARGET_SAMPLE_FORMAT)
 
-        # Log the actual format for debugging.
-        device = QMediaDevices.defaultAudioOutput()
-        logger.debug(
-            "Audio format: %d Hz, %d ch, fmt=%s | device=%s",
-            self._audio_format.sampleRate(),
-            self._audio_format.channelCount(),
-            self._audio_format.sampleFormat().name if hasattr(self._audio_format.sampleFormat(), 'name') else str(self._audio_format.sampleFormat()),
-            device.description() if device else "none",
-        )
+        # Log the actual format for debugging.  Guard the device lookup so
+        # normal runs don't pay for it on every track.
+        if logger.isEnabledFor(logging.DEBUG):
+            device = QMediaDevices.defaultAudioOutput()
+            logger.debug(
+                "Audio format: %d Hz, %d ch, fmt=%s | device=%s",
+                self._audio_format.sampleRate(),
+                self._audio_format.channelCount(),
+                self._audio_format.sampleFormat().name if hasattr(self._audio_format.sampleFormat(), 'name') else str(self._audio_format.sampleFormat()),
+                device.description() if device else "none",
+            )
 
+        self._audio_warmed = True
         self._sink = QAudioSink(self._audio_format, self)
         self._sink.setVolume(self._volume)
         self._sink_device = self._sink.start()
